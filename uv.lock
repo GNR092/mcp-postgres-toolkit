@@ -556,12 +556,14 @@ name = "mcp-postgres-toolkit"
 version = "0.1.0"
 source = { virtual = "." }
 dependencies = [
+    { name = "cryptography" },
     { name = "fastmcp" },
     { name = "psycopg2" },
 ]
 
 [package.metadata]
 requires-dist = [
+    { name = "cryptography", specifier = ">=43.0.0" },
     { name = "fastmcp", specifier = ">=0.1.0" },
     { name = "psycopg2", specifier = ">=2.9.12" },
 ]
