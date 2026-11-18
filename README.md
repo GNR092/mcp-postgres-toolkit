@@ -22,6 +22,8 @@ MCP server para explorar PostgreSQL de forma dinamica y ejecutar consultas de so
 - Dependencias:
   - `fastmcp`
   - `psycopg2`
+- Si `psycopg2` se compila desde su sdist en Linux, se necesita un compilador C, los headers de desarrollo del Python usado, los headers de desarrollo de libpq y `pg_config` disponible en `PATH`.
+- Ejemplo Debian/Ubuntu para el Python empaquetado por la distribución: `sudo apt install build-essential python3-dev libpq-dev`. Los nombres y versiones de los paquetes varían según la distribución y la versión de Python; instala headers que correspondan al intérprete utilizado.
 
 ## Instalacion
 
@@ -75,12 +77,17 @@ Despues puedes consultar:
 ## Seguridad
 
 - `run_query` permite solo `SELECT`.
+- Cada conexion usa transacciones PostgreSQL de solo lectura; la validacion SQL es un rechazo temprano, no una frontera de seguridad.
+- Configura el rol PostgreSQL con privilegios minimos de lectura sobre los objetos necesarios. El toolkit no aprovisiona ni modifica permisos.
 - Se bloquean multiples sentencias en una sola consulta.
-- Campos sensibles se devuelven enmascarados (`***`) en resultados.
+- El enmascarado (`***`) es de mejor esfuerzo: también reconoce aliases de referencias directas cuando psycopg2 informa la tabla y columna de origen. `masked_sensitive_fields` no garantiza que no queden secretos; expresiones, funciones o metadatos ausentes pueden impedir la detección.
+- La protección real de secretos requiere permisos por columna o vistas diseñadas para ocultarlos, accesibles con un rol de mínimo privilegio.
 - Las conexiones persistentes guardan la contrasena cifrada con `MCP_MASTER_KEY`.
 
 ## Notas
 
+- `run_query` y `run_query_safe` aceptan `timeout_ms` (15 s por defecto, limitado a 1–120 s) y devuelven como maximo 200 filas en lotes; `row_count` cuenta el resultado completo, por lo que se consume aunque no se conserve en memoria.
+- El timeout limita la ejecucion de la sentencia en PostgreSQL, no necesariamente el tiempo total para recibir y contar todas las filas.
 - La configuracion de conexion en runtime vive mientras el proceso MCP este encendido.
 - Si reinicias el servidor, vuelve a ejecutar `set_connection_config`.
 - Si usas `save_connection`, define `MCP_MASTER_KEY` en el entorno del servidor.

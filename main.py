@@ -1,6 +1,8 @@
 import os
 import re
 import json
+import tempfile
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Dict, Optional
 
@@ -54,9 +56,49 @@ def _cfg(primary_key: str, *env_keys: str, default: Optional[str] = None) -> Opt
     return _env(*env_keys, default=default)
 
 
+def _reset_connection_database(default_database: Optional[str]) -> None:
+    """Resuelve la base para una nueva conexion sin conservar el perfil previo."""
+    global ACTIVE_DATABASE
+
+    RUNTIME_CONN_CONFIG.pop("default_database", None)
+    if default_database:
+        RUNTIME_CONN_CONFIG["default_database"] = default_database
+    ACTIVE_DATABASE = default_database or _env("DB_NAME", "PGDATABASE")
+
+
 def _ensure_connections_dir() -> None:
     """Crea el directorio de configuracion local si no existe."""
     CONNECTIONS_FILE.parent.mkdir(parents=True, exist_ok=True)
+
+
+@contextmanager
+def _connections_store_lock():
+    """Serializa las operaciones de escritura del almacen entre procesos."""
+    _ensure_connections_dir()
+    lock_path = CONNECTIONS_FILE.with_name(CONNECTIONS_FILE.name + ".lock")
+    with lock_path.open("a+b") as lock_file:
+        if os.name == "nt":
+            import msvcrt
+
+            lock_file.seek(0, os.SEEK_END)
+            if lock_file.tell() == 0:
+                lock_file.write(b"\0")
+                lock_file.flush()
+            lock_file.seek(0)
+            msvcrt.locking(lock_file.fileno(), msvcrt.LK_LOCK, 1)
+            try:
+                yield
+            finally:
+                lock_file.seek(0)
+                msvcrt.locking(lock_file.fileno(), msvcrt.LK_UNLCK, 1)
+        else:
+            import fcntl
+
+            fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
+            try:
+                yield
+            finally:
+                fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
 
 
 def _get_fernet() -> Fernet:
@@ -85,8 +127,20 @@ def _read_connections_store() -> Dict[str, Any]:
 def _write_connections_store(data: Dict[str, Any]) -> None:
     """Persiste el almacén de conexiones en disco."""
     _ensure_connections_dir()
-    with CONNECTIONS_FILE.open("w", encoding="utf-8") as fp:
-        json.dump(data, fp, ensure_ascii=True, indent=2)
+    fd, temp_path = tempfile.mkstemp(
+        dir=CONNECTIONS_FILE.parent,
+        prefix=f".{CONNECTIONS_FILE.name}.",
+        suffix=".tmp",
+    )
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fp:
+            json.dump(data, fp, ensure_ascii=True, indent=2)
+            fp.flush()
+            os.fsync(fp.fileno())
+        os.replace(temp_path, CONNECTIONS_FILE)
+    finally:
+        if os.path.exists(temp_path):
+            os.unlink(temp_path)
 
 
 def _decrypt_connection_payload(encrypted_password: str) -> str:
@@ -104,18 +158,93 @@ def _is_sensitive_column(column_name: str) -> bool:
     return any(re.search(pattern, normalized) for pattern in SENSITIVE_COLUMN_PATTERNS)
 
 
-def _mask_sensitive_rows(rows: list[Dict[str, Any]], mask: str = "***") -> list[Dict[str, Any]]:
+def _sensitive_source_aliases(conn, description) -> set[str]:
+    """Resuelve en lote los alias cuya columna de origen es sensible."""
+    sources: dict[tuple[int, int], set[str]] = {}
+    for column in description or ():
+        name = getattr(column, "name", None)
+        if name is None:
+            try:
+                name = column[0]
+            except (IndexError, TypeError):
+                continue
+
+        table_oid = getattr(column, "table_oid", None)
+        table_column = getattr(column, "table_column", None)
+        if (
+            not isinstance(name, str)
+            or not isinstance(table_oid, int)
+            or isinstance(table_oid, bool)
+            or not 0 < table_oid <= 0xFFFFFFFF
+            or not isinstance(table_column, int)
+            or isinstance(table_column, bool)
+            or table_column <= 0
+            or not -32768 <= table_column <= 32767
+        ):
+            continue
+        sources.setdefault((table_oid, table_column), set()).add(name)
+
+    if not sources:
+        return set()
+
+    value_rows = ", ".join(
+        "(%s::oid, %s::smallint)" for _ in sources
+    )
+    query = f"""
+        SELECT attrelid, attnum, attname
+        FROM pg_catalog.pg_attribute
+        WHERE (attrelid, attnum) IN ({value_rows})
+          AND NOT attisdropped
+    """
+    params = tuple(value for source in sources for value in source)
+    with conn.cursor() as cur:
+        cur.execute(query, params)
+        sensitive_sources = {
+            (row["attrelid"], row["attnum"])
+            for row in cur.fetchall()
+            if _is_sensitive_column(row["attname"])
+        }
+
+    # Duplicate output names share one dict key; mask it if any source is sensitive.
+    return {
+        name
+        for source, names in sources.items()
+        if source in sensitive_sources
+        for name in names
+    }
+
+
+def _mask_sensitive_rows(
+    rows: list[Dict[str, Any]],
+    mask: str = "***",
+    source_sensitive_columns: Optional[set[str]] = None,
+) -> list[Dict[str, Any]]:
     """Enmascara campos sensibles en un conjunto de filas."""
+    source_sensitive_columns = source_sensitive_columns or set()
     masked_rows: list[Dict[str, Any]] = []
     for row in rows:
         masked_row: Dict[str, Any] = {}
         for key, value in row.items():
-            if _is_sensitive_column(key) and value is not None:
+            if (
+                (_is_sensitive_column(key) or key in source_sensitive_columns)
+                and value is not None
+            ):
                 masked_row[key] = mask
             else:
                 masked_row[key] = value
         masked_rows.append(masked_row)
     return masked_rows
+
+
+def _fetch_limited_rows(cur, limit: int = MAX_DEFAULT_ROWS) -> tuple[list[Dict[str, Any]], int]:
+    """Lee resultados en lotes, conservando solo el limite y contando el total."""
+    rows = []
+    row_count = 0
+    while batch := cur.fetchmany(limit):
+        if row_count < limit:
+            rows.extend(batch[: limit - row_count])
+        row_count += len(batch)
+    return rows, row_count
 
 
 def _validate_single_statement(query: str) -> None:
@@ -162,8 +291,17 @@ def get_db_connection(database: Optional[str] = None):
         user=_cfg("user", "DB_USER", "PGUSER"),
         password=_cfg("password", "DB_PASS", "PGPASSWORD"),
         port=_cfg("port", "DB_PORT", "PGPORT", default="5432"),
+        connect_timeout=5,
         cursor_factory=RealDictCursor,
     )
+    try:
+        conn.set_session(readonly=True)
+    except Exception:
+        try:
+            conn.close()
+        except Exception:
+            pass
+        raise
     return conn
 
 
@@ -218,7 +356,11 @@ def get_active_database() -> Dict[str, Any]:
     Returns:
         Diccionario con `active_database`.
     """
-    return {"active_database": ACTIVE_DATABASE or _env("DB_NAME", "PGDATABASE")}
+    return {
+        "active_database": ACTIVE_DATABASE
+        or RUNTIME_CONN_CONFIG.get("default_database")
+        or _env("DB_NAME", "PGDATABASE")
+    }
 
 
 @app.tool
@@ -245,13 +387,13 @@ def set_connection_config(
     Returns:
         Configuracion activa sin exponer la contrasena.
     """
+    global ACTIVE_DATABASE
+
     RUNTIME_CONN_CONFIG["host"] = host
     RUNTIME_CONN_CONFIG["user"] = user
     RUNTIME_CONN_CONFIG["password"] = password
     RUNTIME_CONN_CONFIG["port"] = str(port)
-
-    if default_database:
-        RUNTIME_CONN_CONFIG["default_database"] = default_database
+    _reset_connection_database(default_database)
 
     return {
         "configured": True,
@@ -296,17 +438,18 @@ def save_connection(
     Requiere MCP_MASTER_KEY para cifrar la contrasena.
     """
     fernet = _get_fernet()
-    store = _read_connections_store()
     encrypted_password = fernet.encrypt(password.encode("utf-8")).decode("utf-8")
 
-    store["connections"][alias] = {
-        "host": host,
-        "user": user,
-        "port": str(port),
-        "default_database": default_database,
-        "password": encrypted_password,
-    }
-    _write_connections_store(store)
+    with _connections_store_lock():
+        store = _read_connections_store()
+        store["connections"][alias] = {
+            "host": host,
+            "user": user,
+            "port": str(port),
+            "default_database": default_database,
+            "password": encrypted_password,
+        }
+        _write_connections_store(store)
 
     return {
         "saved": True,
@@ -357,10 +500,7 @@ def use_connection(alias: str) -> Dict[str, Any]:
     RUNTIME_CONN_CONFIG["user"] = cfg["user"]
     RUNTIME_CONN_CONFIG["password"] = password
     RUNTIME_CONN_CONFIG["port"] = str(cfg.get("port", "5432"))
-
-    if cfg.get("default_database"):
-        RUNTIME_CONN_CONFIG["default_database"] = cfg["default_database"]
-        ACTIVE_DATABASE = cfg["default_database"]
+    _reset_connection_database(cfg.get("default_database"))
 
     return {
         "active_alias": alias,
@@ -374,23 +514,29 @@ def use_connection(alias: str) -> Dict[str, Any]:
 @app.tool
 def remove_connection(alias: str) -> Dict[str, Any]:
     """Elimina un alias de conexion persistente."""
-    store = _read_connections_store()
-    if alias not in store["connections"]:
-        raise ValueError(f"No existe conexion guardada con alias '{alias}'.")
+    with _connections_store_lock():
+        store = _read_connections_store()
+        if alias not in store["connections"]:
+            raise ValueError(f"No existe conexion guardada con alias '{alias}'.")
 
-    del store["connections"][alias]
-    _write_connections_store(store)
+        del store["connections"][alias]
+        _write_connections_store(store)
     return {"removed": True, "alias": alias}
 
 
 @app.tool
-def run_query(query: str, database: Optional[str] = None) -> Dict[str, Any]:
+def run_query(
+    query: str,
+    database: Optional[str] = None,
+    timeout_ms: int = 15000,
+) -> Dict[str, Any]:
     """
     Ejecuta una consulta SQL de solo lectura (SELECT).
 
     Args:
         query: Sentencia SQL a ejecutar (solo SELECT).
         database: Base de datos destino. Si no se envia, usa la base activa o `DB_NAME`.
+        timeout_ms: Timeout por consulta en milisegundos.
 
     Returns:
         Diccionario con `database` utilizada y `rows` con el resultado.
@@ -401,18 +547,27 @@ def run_query(query: str, database: Optional[str] = None) -> Dict[str, Any]:
     _validate_read_only_sql(query)
 
     target_database = _resolve_database(database)
+    safe_timeout = max(1000, min(timeout_ms, 120000))
     conn = get_db_connection(database=target_database)
     try:
-        with conn.cursor() as cur:
-            cur.execute(query)
-            rows = cur.fetchall()
-            limited_rows = rows[:MAX_DEFAULT_ROWS]
-            masked_rows = _mask_sensitive_rows(limited_rows)
+        with conn:
+            with conn.cursor() as timeout_cur:
+                timeout_cur.execute("SET LOCAL statement_timeout = %s", (safe_timeout,))
+            with conn.cursor(name="mcp_run_query") as cur:
+                cur.execute(query)
+                description = cur.description
+                rows, row_count = _fetch_limited_rows(cur)
+            source_sensitive_columns = _sensitive_source_aliases(conn, description)
+            masked_rows = _mask_sensitive_rows(
+                rows,
+                source_sensitive_columns=source_sensitive_columns,
+            )
         return {
             "database": target_database,
-            "row_count": len(rows),
+            "timeout_ms": safe_timeout,
+            "row_count": row_count,
             "rows": masked_rows,
-            "rows_limited": len(rows) > MAX_DEFAULT_ROWS,
+            "rows_limited": row_count > MAX_DEFAULT_ROWS,
             "masked_sensitive_fields": True,
         }
     finally:
@@ -445,19 +600,24 @@ def run_query_safe(
     conn = get_db_connection(database=target_database)
     try:
         with conn:
-            with conn.cursor() as cur:
-                cur.execute("SET LOCAL statement_timeout = %s", (safe_timeout,))
+            with conn.cursor() as timeout_cur:
+                timeout_cur.execute("SET LOCAL statement_timeout = %s", (safe_timeout,))
+            with conn.cursor(name="mcp_run_query_safe") as cur:
                 cur.execute(query, params or [])
-                rows = cur.fetchall()
-                limited_rows = rows[:MAX_DEFAULT_ROWS]
-                masked_rows = _mask_sensitive_rows(limited_rows)
+                description = cur.description
+                rows, row_count = _fetch_limited_rows(cur)
+            source_sensitive_columns = _sensitive_source_aliases(conn, description)
+            masked_rows = _mask_sensitive_rows(
+                rows,
+                source_sensitive_columns=source_sensitive_columns,
+            )
 
         return {
             "database": target_database,
             "timeout_ms": safe_timeout,
-            "row_count": len(rows),
+            "row_count": row_count,
             "rows": masked_rows,
-            "rows_limited": len(rows) > MAX_DEFAULT_ROWS,
+            "rows_limited": row_count > MAX_DEFAULT_ROWS,
             "masked_sensitive_fields": True,
         }
     finally:
@@ -579,22 +739,30 @@ def describe_foreign_keys(
             cur.execute(
                 """
                 SELECT
-                    tc.constraint_name,
-                    kcu.column_name,
-                    ccu.table_schema AS foreign_table_schema,
-                    ccu.table_name AS foreign_table_name,
-                    ccu.column_name AS foreign_column_name
-                FROM information_schema.table_constraints tc
-                JOIN information_schema.key_column_usage kcu
-                  ON tc.constraint_name = kcu.constraint_name
-                 AND tc.table_schema = kcu.table_schema
-                JOIN information_schema.constraint_column_usage ccu
-                  ON ccu.constraint_name = tc.constraint_name
-                 AND ccu.table_schema = tc.table_schema
-                WHERE tc.constraint_type = 'FOREIGN KEY'
-                  AND tc.table_schema = %s
-                  AND tc.table_name = %s
-                ORDER BY tc.constraint_name, kcu.ordinal_position;
+                    con.conname AS constraint_name,
+                    src_att.attname AS column_name,
+                    dst_ns.nspname AS foreign_table_schema,
+                    dst.relname AS foreign_table_name,
+                    dst_att.attname AS foreign_column_name
+                FROM pg_constraint con
+                JOIN pg_class src ON src.oid = con.conrelid
+                JOIN pg_namespace src_ns ON src_ns.oid = src.relnamespace
+                JOIN pg_class dst ON dst.oid = con.confrelid
+                JOIN pg_namespace dst_ns ON dst_ns.oid = dst.relnamespace
+                JOIN LATERAL unnest(con.conkey) WITH ORDINALITY AS src_key(attnum, ord)
+                  ON TRUE
+                JOIN LATERAL unnest(con.confkey) WITH ORDINALITY AS dst_key(attnum, ord)
+                  ON dst_key.ord = src_key.ord
+                JOIN pg_attribute src_att
+                  ON src_att.attrelid = src.oid
+                 AND src_att.attnum = src_key.attnum
+                JOIN pg_attribute dst_att
+                  ON dst_att.attrelid = dst.oid
+                 AND dst_att.attnum = dst_key.attnum
+                WHERE con.contype = 'f'
+                  AND src_ns.nspname = %s
+                  AND src.relname = %s
+                ORDER BY con.conname, src_key.ord;
                 """,
                 (schema, table_name),
             )
