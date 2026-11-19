@@ -24,18 +24,18 @@ SENSITIVE_COLUMN_PATTERNS = [
     r"api[_-]?key",
     r"firma",
 ]
-DANGEROUS_SQL_PATTERNS = [
-    r"\bdrop\b",
-    r"\balter\b",
-    r"\btruncate\b",
-    r"\binsert\b",
-    r"\bupdate\b",
-    r"\bdelete\b",
-    r"\bgrant\b",
-    r"\brevoke\b",
-    r"\bcreate\b",
-    r"\bcomment\b",
-]
+DANGEROUS_SQL_KEYWORDS = {
+    "drop",
+    "alter",
+    "truncate",
+    "insert",
+    "update",
+    "delete",
+    "grant",
+    "revoke",
+    "create",
+    "comment",
+}
 CONNECTIONS_FILE = Path.home() / ".config" / "mcp-postgres-toolkit" / "connections.json"
 
 
@@ -236,34 +236,90 @@ def _mask_sensitive_rows(
     return masked_rows
 
 
-def _fetch_limited_rows(cur, limit: int = MAX_DEFAULT_ROWS) -> tuple[list[Dict[str, Any]], int]:
-    """Lee resultados en lotes, conservando solo el limite y contando el total."""
-    rows = []
-    row_count = 0
-    while batch := cur.fetchmany(limit):
-        if row_count < limit:
-            rows.extend(batch[: limit - row_count])
-        row_count += len(batch)
-    return rows, row_count
+def _fetch_limited_rows(
+    cur,
+    limit: int = MAX_DEFAULT_ROWS,
+) -> tuple[list[Dict[str, Any]], int, bool]:
+    """Lee como máximo el límite y una fila para detectar truncamiento."""
+    batch = cur.fetchmany(limit + 1)
+    return batch[:limit], min(len(batch), limit), len(batch) > limit
 
 
-def _validate_single_statement(query: str) -> None:
+def _sql_tokens(query: str) -> list[str]:
+    tokens = []
+    index = 0
+    while index < len(query):
+        if query[index].isspace():
+            index += 1
+        elif query.startswith("--", index):
+            end = query.find("\n", index)
+            index = len(query) if end < 0 else end + 1
+        elif query.startswith("/*", index):
+            index += 2
+            depth = 1
+            while index < len(query) and depth:
+                if query.startswith("/*", index):
+                    depth += 1
+                    index += 2
+                elif query.startswith("*/", index):
+                    depth -= 1
+                    index += 2
+                else:
+                    index += 1
+        elif query[index] in "'\"":
+            quote = query[index]
+            escape_string = (
+                quote == "'"
+                and index > 0
+                and query[index - 1] in "eE"
+                and (index < 2 or not (query[index - 2].isalnum() or query[index - 2] in "_$"))
+            )
+            index += 1
+            while index < len(query):
+                if escape_string and query[index] == "\\":
+                    index += 2
+                elif query[index] == quote:
+                    if index + 1 < len(query) and query[index + 1] == quote:
+                        index += 2
+                    else:
+                        index += 1
+                        break
+                else:
+                    index += 1
+        elif query[index] == "$" and (
+            delimiter := re.match(r"\$(?:[A-Za-z_][A-Za-z_0-9]*)?\$", query[index:])
+        ):
+            marker = delimiter.group()
+            end = query.find(marker, index + len(marker))
+            index = len(query) if end < 0 else end + len(marker)
+        elif query[index] == ";":
+            tokens.append(";")
+            index += 1
+        elif word := re.match(r"[A-Za-z_][A-Za-z_0-9$]*", query[index:]):
+            tokens.append(word.group().lower())
+            index += len(word.group())
+        else:
+            index += 1
+    return tokens
+
+
+def _validate_single_statement(query: str) -> list[str]:
     """Valida que la consulta sea una sola sentencia SQL."""
-    normalized = query.strip().rstrip(";")
-    if ";" in normalized:
+    tokens = _sql_tokens(query)
+    separators = [index for index, token in enumerate(tokens) if token == ";"]
+    if len(separators) > 1 or (separators and separators[0] != len(tokens) - 1):
         raise ValueError("Solo se permite una sentencia SQL por consulta.")
+    return tokens
 
 
 def _validate_read_only_sql(query: str) -> None:
-    """Valida que la consulta sea de solo lectura y sin keywords peligrosas."""
-    normalized = query.strip().lower()
-    if not (normalized.startswith("select") or normalized.startswith("with")):
+    """Valida el tipo de sentencia antes de ejecutar en una transacción de solo lectura."""
+    tokens = _validate_single_statement(query)
+    if not tokens or tokens[0] not in {"select", "with"}:
         raise ValueError("Solo se permiten consultas de lectura (SELECT/WITH).")
 
-    if any(re.search(pattern, normalized) for pattern in DANGEROUS_SQL_PATTERNS):
+    if DANGEROUS_SQL_KEYWORDS.intersection(tokens):
         raise ValueError("La consulta contiene keywords bloqueadas por seguridad.")
-
-    _validate_single_statement(query)
 
 
 def get_db_connection(database: Optional[str] = None):
@@ -292,6 +348,7 @@ def get_db_connection(database: Optional[str] = None):
         password=_cfg("password", "DB_PASS", "PGPASSWORD"),
         port=_cfg("port", "DB_PORT", "PGPORT", default="5432"),
         connect_timeout=5,
+        options="-c statement_timeout=15000",
         cursor_factory=RealDictCursor,
     )
     try:
@@ -524,28 +581,14 @@ def remove_connection(alias: str) -> Dict[str, Any]:
     return {"removed": True, "alias": alias}
 
 
-@app.tool
-def run_query(
+def _execute_read_query(
     query: str,
-    database: Optional[str] = None,
-    timeout_ms: int = 15000,
+    params: Optional[list[Any]],
+    database: Optional[str],
+    timeout_ms: int,
+    cursor_name: str,
 ) -> Dict[str, Any]:
-    """
-    Ejecuta una consulta SQL de solo lectura (SELECT).
-
-    Args:
-        query: Sentencia SQL a ejecutar (solo SELECT).
-        database: Base de datos destino. Si no se envia, usa la base activa o `DB_NAME`.
-        timeout_ms: Timeout por consulta en milisegundos.
-
-    Returns:
-        Diccionario con `database` utilizada y `rows` con el resultado.
-
-    Raises:
-        ValueError: Si la consulta no inicia con SELECT.
-    """
     _validate_read_only_sql(query)
-
     target_database = _resolve_database(database)
     safe_timeout = max(1000, min(timeout_ms, 120000))
     conn = get_db_connection(database=target_database)
@@ -553,10 +596,13 @@ def run_query(
         with conn:
             with conn.cursor() as timeout_cur:
                 timeout_cur.execute("SET LOCAL statement_timeout = %s", (safe_timeout,))
-            with conn.cursor(name="mcp_run_query") as cur:
-                cur.execute(query)
+            with conn.cursor(name=cursor_name) as cur:
+                if params is None:
+                    cur.execute(query)
+                else:
+                    cur.execute(query, params)
                 description = cur.description
-                rows, row_count = _fetch_limited_rows(cur)
+                rows, row_count, rows_limited = _fetch_limited_rows(cur)
             source_sensitive_columns = _sensitive_source_aliases(conn, description)
             masked_rows = _mask_sensitive_rows(
                 rows,
@@ -567,11 +613,21 @@ def run_query(
             "timeout_ms": safe_timeout,
             "row_count": row_count,
             "rows": masked_rows,
-            "rows_limited": row_count > MAX_DEFAULT_ROWS,
+            "rows_limited": rows_limited,
             "masked_sensitive_fields": True,
         }
     finally:
         conn.close()
+
+
+@app.tool
+def run_query(
+    query: str,
+    database: Optional[str] = None,
+    timeout_ms: int = 15000,
+) -> Dict[str, Any]:
+    """Ejecuta una consulta SQL de solo lectura (SELECT/WITH)."""
+    return _execute_read_query(query, None, database, timeout_ms, "mcp_run_query")
 
 
 @app.tool
@@ -581,47 +637,8 @@ def run_query_safe(
     database: Optional[str] = None,
     timeout_ms: int = 15000,
 ) -> Dict[str, Any]:
-    """
-    Ejecuta una consulta parametrizada de solo lectura con timeout.
-
-    Args:
-        query: Consulta SQL SELECT/WITH.
-        params: Parametros para placeholders (%s).
-        database: Base destino opcional.
-        timeout_ms: Timeout por consulta en milisegundos.
-
-    Returns:
-        Diccionario con filas, metadatos y estado de enmascarado.
-    """
-    _validate_read_only_sql(query)
-    target_database = _resolve_database(database)
-    safe_timeout = max(1000, min(timeout_ms, 120000))
-
-    conn = get_db_connection(database=target_database)
-    try:
-        with conn:
-            with conn.cursor() as timeout_cur:
-                timeout_cur.execute("SET LOCAL statement_timeout = %s", (safe_timeout,))
-            with conn.cursor(name="mcp_run_query_safe") as cur:
-                cur.execute(query, params or [])
-                description = cur.description
-                rows, row_count = _fetch_limited_rows(cur)
-            source_sensitive_columns = _sensitive_source_aliases(conn, description)
-            masked_rows = _mask_sensitive_rows(
-                rows,
-                source_sensitive_columns=source_sensitive_columns,
-            )
-
-        return {
-            "database": target_database,
-            "timeout_ms": safe_timeout,
-            "row_count": row_count,
-            "rows": masked_rows,
-            "rows_limited": row_count > MAX_DEFAULT_ROWS,
-            "masked_sensitive_fields": True,
-        }
-    finally:
-        conn.close()
+    """Ejecuta una consulta parametrizada de solo lectura con timeout."""
+    return _execute_read_query(query, params or [], database, timeout_ms, "mcp_run_query_safe")
 
 
 @app.tool
@@ -709,7 +726,7 @@ def list_schemas(database: Optional[str] = None) -> Dict[str, Any]:
                 SELECT schema_name
                 FROM information_schema.schemata
                 WHERE schema_name NOT IN ('information_schema')
-                  AND schema_name NOT LIKE 'pg_%'
+                  AND left(schema_name, 3) <> 'pg_'
                 ORDER BY schema_name;
                 """
             )
@@ -826,6 +843,7 @@ def describe_table(table_name: str, schema: str = "public", database: Optional[s
                 JOIN information_schema.key_column_usage kcu
                   ON tc.constraint_name = kcu.constraint_name
                  AND tc.table_schema = kcu.table_schema
+                 AND tc.table_name = kcu.table_name
                 WHERE tc.constraint_type = 'PRIMARY KEY'
                   AND tc.table_schema = %s
                   AND tc.table_name = %s
@@ -872,7 +890,10 @@ def sample_table(
     conn = get_db_connection(database=target_database)
     try:
         with conn.cursor() as cur:
-            query = f'SELECT * FROM "{schema}"."{table_name}" LIMIT %s'
+            query = sql.SQL("SELECT * FROM {}.{} LIMIT %s").format(
+                sql.Identifier(schema),
+                sql.Identifier(table_name),
+            )
             cur.execute(query, (safe_limit,))
             rows = cur.fetchall()
             masked_rows = _mask_sensitive_rows(rows)
@@ -983,8 +1004,7 @@ def count_rows(
     )
 
     if where:
-        _validate_single_statement(where)
-        if any(re.search(pattern, where.lower()) for pattern in DANGEROUS_SQL_PATTERNS):
+        if DANGEROUS_SQL_KEYWORDS.intersection(_validate_single_statement(where)):
             raise ValueError("El filtro WHERE contiene keywords bloqueadas por seguridad.")
         final_query = base_query + sql.SQL(" WHERE ") + sql.SQL(where)
     else:
@@ -1013,7 +1033,7 @@ def count_rows(
 def run() -> None:
     """Punto de entrada CLI del servidor MCP."""
     try:
-        app.run()
+        app.run(transport="stdio")
     except KeyboardInterrupt:
         pass
 

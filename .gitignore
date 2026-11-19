@@ -18,3 +18,7 @@ wheels/
 .gemini/ 
 .opencode/ 
 .codesearch.db 
+
+# Local-only notes and audit output
+docs/gnu-nano-syntax-highlighting.md
+docs/repository-audit-2026-11-18.md

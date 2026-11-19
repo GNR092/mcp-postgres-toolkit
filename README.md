@@ -22,6 +22,7 @@ MCP server para explorar PostgreSQL de forma dinamica y ejecutar consultas de so
 - Dependencias:
   - `fastmcp`
   - `psycopg2`
+  - `cryptography`
 - Si `psycopg2` se compila desde su sdist en Linux, se necesita un compilador C, los headers de desarrollo del Python usado, los headers de desarrollo de libpq y `pg_config` disponible en `PATH`.
 - Ejemplo Debian/Ubuntu para el Python empaquetado por la distribución: `sudo apt install build-essential python3-dev libpq-dev`. Los nombres y versiones de los paquetes varían según la distribución y la versión de Python; instala headers que correspondan al intérprete utilizado.
 
@@ -31,11 +32,15 @@ MCP server para explorar PostgreSQL de forma dinamica y ejecutar consultas de so
 uv sync
 ```
 
+`build.sh` construye el wheel y lo instala solo en `.venv`; ejecuta primero `uv sync`.
+
 ## Ejecucion
 
 ```bash
 mcp-postgres-toolkit
 ```
+
+El entry point usa exclusivamente transporte `stdio`; las conexiones HTTP/SSE no están habilitadas.
 
 ## Configuracion de conexion (runtime)
 
@@ -76,8 +81,9 @@ Despues puedes consultar:
 
 ## Seguridad
 
-- `run_query` permite solo `SELECT`.
+- `run_query` permite `SELECT` y `WITH` de solo lectura.
 - Cada conexion usa transacciones PostgreSQL de solo lectura; la validacion SQL es un rechazo temprano, no una frontera de seguridad.
+- El transporte `stdio` mantiene la configuración activa dentro del proceso del cliente; no se ofrece un modo HTTP multiusuario.
 - Configura el rol PostgreSQL con privilegios minimos de lectura sobre los objetos necesarios. El toolkit no aprovisiona ni modifica permisos.
 - Se bloquean multiples sentencias en una sola consulta.
 - El enmascarado (`***`) es de mejor esfuerzo: también reconoce aliases de referencias directas cuando psycopg2 informa la tabla y columna de origen. `masked_sensitive_fields` no garantiza que no queden secretos; expresiones, funciones o metadatos ausentes pueden impedir la detección.
@@ -86,8 +92,8 @@ Despues puedes consultar:
 
 ## Notas
 
-- `run_query` y `run_query_safe` aceptan `timeout_ms` (15 s por defecto, limitado a 1–120 s) y devuelven como maximo 200 filas en lotes; `row_count` cuenta el resultado completo, por lo que se consume aunque no se conserve en memoria.
-- El timeout limita la ejecucion de la sentencia en PostgreSQL, no necesariamente el tiempo total para recibir y contar todas las filas.
+- `run_query` y `run_query_safe` aceptan `timeout_ms` (15 s por defecto, limitado a 1–120 s) y devuelven como máximo 200 filas. `row_count` cuenta solo las filas devueltas y `rows_limited` indica si había más; no se calcula el total completo.
+- Todas las operaciones usan un timeout PostgreSQL predeterminado de 15 s; `run_query`, `run_query_safe`, `explain_query` y `count_rows` permiten ajustarlo mediante `timeout_ms`.
 - La configuracion de conexion en runtime vive mientras el proceso MCP este encendido.
 - Si reinicias el servidor, vuelve a ejecutar `set_connection_config`.
 - Si usas `save_connection`, define `MCP_MASTER_KEY` en el entorno del servidor.
